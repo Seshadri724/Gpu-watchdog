@@ -1,0 +1,17 @@
+# Python / Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local run artifacts & logs
+artifacts/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,31 @@
+name: GPU-Watchdog CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Validate Prometheus & Compose YAML configs
+        run: |
+          python -c "import yaml, json; yaml.safe_load(open('prometheus/prometheus.yml')); yaml.safe_load(open('prometheus/alerts.yml')); yaml.safe_load(open('docker-compose.yml')); json.load(open('grafana/dashboards/gpu-watchdog-overview.json'))"
+
+      - name: Run unit & integration tests
+        run: pytest -v --cov=watchdog --cov=exporter

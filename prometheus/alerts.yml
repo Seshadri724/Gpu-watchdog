@@ -1,0 +1,29 @@
+groups:
+  - name: gpu_sre_alerts
+    rules:
+      - alert: GPUHighVRAMUsage
+        expr: (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) * 100 > 85
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU VRAM nearing OOM (>85%)"
+          description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) VRAM usage is {{ printf \"%.1f\" $value }}%."
+
+      - alert: GPUThermalThrottlingRisk
+        expr: DCGM_FI_DEV_GPU_TEMP > 80
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU temperature exceeded 80°C"
+          description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) temperature is {{ $value }}°C."
+
+      - alert: GPUIdleCostWaste
+        expr: DCGM_FI_DEV_GPU_UTIL < 15 and DCGM_FI_DEV_FB_USED > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU memory allocated but compute utilisation < 15% (CPU/data bottleneck)"
+          description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) has >500 MiB VRAM allocated while SM/compute utilisation is below 15%."
