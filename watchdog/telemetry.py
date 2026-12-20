@@ -1,4 +1,4 @@
-"""GPU telemetry collection via NVML (pynvml) with nvidia-smi fallback and mock support."""
+"""GPU telemetry collection via NVML (pynvml) with per-PID attribution, nvidia-smi fallback, and mock support."""
 
 from __future__ import annotations
 
@@ -7,8 +7,21 @@ import io
 import socket
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Protocol
+
+
+@dataclass(frozen=True)
+class GPUProcessInfo:
+    """Active process holding GPU VRAM (for on-call PID attribution)."""
+
+    pid: int
+    name: str
+    used_vram_mib: float
+    kind: str = "compute"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -31,6 +44,7 @@ class GPUMetricsSnapshot:
     sm_clock_mhz: float
     mem_clock_mhz: float
     timestamp: float
+    processes: tuple[GPUProcessInfo, ...] = field(default_factory=tuple)
 
     def to_dcgm_variables(self) -> dict[str, float]:
         """Return a mapping of DCGM metric names to current float values."""
@@ -44,6 +58,7 @@ class GPUMetricsSnapshot:
             "DCGM_FI_DEV_POWER_USAGE": self.power_usage_w,
             "DCGM_FI_DEV_SM_CLOCK": self.sm_clock_mhz,
             "DCGM_FI_DEV_MEM_CLOCK": self.mem_clock_mhz,
+            "up": 1.0,
         }
 
     def to_labels(self) -> dict[str, str]:
@@ -56,8 +71,15 @@ class GPUMetricsSnapshot:
             "Hostname": self.hostname,
         }
 
+    def top_processes(self, limit: int = 5) -> list[dict]:
+        """Return top GPU memory-consuming processes sorted descending by VRAM."""
+        ordered = sorted(self.processes, key=lambda p: p.used_vram_mib, reverse=True)
+        return [p.to_dict() for p in ordered[:limit]]
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data["processes"] = [p.to_dict() for p in self.processes]
+        return data
 
 
 class TelemetryProvider(Protocol):
@@ -88,8 +110,15 @@ def _safe_float(raw: str | float | int | None, default: float = 0.0) -> float:
         return default
 
 
+def _normalize_nvml_mem_mib(raw_bytes: int | None) -> float:
+    """Convert NVML usedGpuMemory bytes safely (handling WDDM N/A sentinel values)."""
+    if raw_bytes is None or raw_bytes <= 0 or raw_bytes > 10**14:
+        return 0.0
+    return round(raw_bytes / (1024**2), 2)
+
+
 class NVMLTelemetryProvider:
-    """Collects GPU metrics directly via NVIDIA Management Library (pynvml)."""
+    """Collects GPU metrics and per-PID process attribution directly via NVML (pynvml)."""
 
     backend_name = "nvml"
 
@@ -106,6 +135,40 @@ class NVMLTelemetryProvider:
             return fn(*args)
         except self._nvml.NVMLError:
             return default
+
+    def _process_name(self, pid: int) -> str:
+        raw = self._safe_call(self._nvml.nvmlSystemGetProcessName, pid, default="")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        text = str(raw).strip()
+        if not text:
+            return f"pid-{pid}"
+        return text.replace("\\", "/").split("/")[-1]
+
+    def _collect_processes(self, handle) -> tuple[GPUProcessInfo, ...]:
+        seen: dict[int, GPUProcessInfo] = {}
+        queries = [
+            ("compute", getattr(self._nvml, "nvmlDeviceGetComputeRunningProcesses", None)),
+            ("graphics", getattr(self._nvml, "nvmlDeviceGetGraphicsRunningProcesses", None)),
+        ]
+        for kind, fn in queries:
+            if fn is None:
+                continue
+            procs = self._safe_call(fn, handle, default=[]) or []
+            for p in procs:
+                pid = int(getattr(p, "pid", 0))
+                if pid <= 0:
+                    continue
+                mem_mib = _normalize_nvml_mem_mib(getattr(p, "usedGpuMemory", None))
+                existing = seen.get(pid)
+                if existing is None or mem_mib > existing.used_vram_mib:
+                    seen[pid] = GPUProcessInfo(
+                        pid=pid,
+                        name=self._process_name(pid),
+                        used_vram_mib=mem_mib,
+                        kind=kind if existing is None else existing.kind,
+                    )
+        return tuple(sorted(seen.values(), key=lambda x: x.used_vram_mib, reverse=True))
 
     def collect(self) -> list[GPUMetricsSnapshot]:
         now = time.time()
@@ -153,6 +216,7 @@ class NVMLTelemetryProvider:
                     self._nvml.nvmlDeviceGetClockInfo, handle, self._nvml.NVML_CLOCK_MEM, default=0.0
                 )
             )
+            processes = self._collect_processes(handle)
 
             snapshots.append(
                 GPUMetricsSnapshot(
@@ -172,6 +236,7 @@ class NVMLTelemetryProvider:
                     sm_clock_mhz=round(sm_clock, 1),
                     mem_clock_mhz=round(mem_clock, 1),
                     timestamp=now,
+                    processes=processes,
                 )
             )
         return snapshots
@@ -196,12 +261,38 @@ class NvidiaSmiTelemetryProvider:
 
     def __init__(self, hostname: str | None = None) -> None:
         self._hostname = hostname or socket.gethostname()
-        # Verify nvidia-smi responds cleanly on construction.
         _ = self.collect()
 
     @classmethod
-    def parse_csv(cls, csv_text: str, hostname: str, timestamp: float | None = None) -> list[GPUMetricsSnapshot]:
+    def parse_processes_csv(cls, csv_text: str) -> dict[str, list[GPUProcessInfo]]:
+        by_uuid: dict[str, list[GPUProcessInfo]] = {}
+        reader = csv.reader(io.StringIO(csv_text.strip()))
+        for row in reader:
+            if not row or len(row) < 4:
+                continue
+            uuid = row[0].strip()
+            pid = int(_safe_float(row[1], 0))
+            if pid <= 0:
+                continue
+            raw_name = row[2].strip().replace("\\", "/").split("/")[-1]
+            used_mib = _safe_float(row[3], 0.0)
+            by_uuid.setdefault(uuid, []).append(
+                GPUProcessInfo(pid=pid, name=raw_name or f"pid-{pid}", used_vram_mib=round(used_mib, 2))
+            )
+        for procs in by_uuid.values():
+            procs.sort(key=lambda x: x.used_vram_mib, reverse=True)
+        return by_uuid
+
+    @classmethod
+    def parse_csv(
+        cls,
+        csv_text: str,
+        hostname: str,
+        timestamp: float | None = None,
+        processes_by_uuid: dict[str, list[GPUProcessInfo]] | None = None,
+    ) -> list[GPUMetricsSnapshot]:
         now = timestamp if timestamp is not None else time.time()
+        proc_map = processes_by_uuid or {}
         snapshots: list[GPUMetricsSnapshot] = []
         reader = csv.reader(io.StringIO(csv_text.strip()))
         for row in reader:
@@ -232,6 +323,7 @@ class NvidiaSmiTelemetryProvider:
                     sm_clock_mhz=round(_safe_float(row[11]), 1),
                     mem_clock_mhz=round(_safe_float(row[12]), 1),
                     timestamp=now,
+                    processes=tuple(proc_map.get(uuid, [])),
                 )
             )
         return snapshots
@@ -248,7 +340,24 @@ class NvidiaSmiTelemetryProvider:
             check=True,
             timeout=5,
         )
-        return self.parse_csv(proc.stdout, hostname=self._hostname)
+        proc_map: dict[str, list[GPUProcessInfo]] = {}
+        try:
+            apps = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if apps.returncode == 0 and apps.stdout.strip():
+                proc_map = self.parse_processes_csv(apps.stdout)
+        except Exception:
+            proc_map = {}
+        return self.parse_csv(proc.stdout, hostname=self._hostname, processes_by_uuid=proc_map)
 
     def close(self) -> None:
         return None
@@ -278,6 +387,7 @@ class MockTelemetryProvider:
             temp = min(84.0, 56.0 + elapsed * 0.8)
             power = 48.5
             sm_clock = 2490.0
+            procs = (GPUProcessInfo(pid=4242, name="stress_scenarios.py", used_vram_mib=960.0),)
         elif self._scenario == "bottleneck":
             used = 1120.0
             util = 4.0
@@ -285,6 +395,7 @@ class MockTelemetryProvider:
             temp = 47.0
             power = 15.2
             sm_clock = 1200.0
+            procs = (GPUProcessInfo(pid=5150, name="dataloader_worker.py", used_vram_mib=1024.0),)
         elif self._scenario == "leak":
             used = min(self._total_vram_mib * 0.91, 512.0 + elapsed * 180.0)
             util = 8.0
@@ -292,6 +403,7 @@ class MockTelemetryProvider:
             temp = 52.0
             power = 19.0
             sm_clock = 1500.0
+            procs = (GPUProcessInfo(pid=6600, name="train_leak.py", used_vram_mib=round(used - 128.0, 2)),)
         else:
             used = 240.0
             util = 1.0
@@ -299,6 +411,7 @@ class MockTelemetryProvider:
             temp = 44.0
             power = 12.0
             sm_clock = 420.0
+            procs = ()
 
         free = max(0.0, self._total_vram_mib - used)
         pct = (used / self._total_vram_mib) * 100.0
@@ -320,6 +433,7 @@ class MockTelemetryProvider:
                 sm_clock_mhz=sm_clock,
                 mem_clock_mhz=7001.0,
                 timestamp=time.time(),
+                processes=procs,
             )
         ]
 

@@ -1,0 +1,41 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default-webhook
+  group_by: ["alertname", "gpu", "category"]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: critical-webhook
+      repeat_interval: 15m
+    - matchers:
+        - category="finops"
+      receiver: finops-webhook
+      repeat_interval: 2h
+
+# Suppress predictive warning when critical high-VRAM OOM alert is already firing on the same GPU.
+inhibit_rules:
+  - source_matchers:
+      - alertname="GPUHighVRAMUsage"
+      - severity="critical"
+    target_matchers:
+      - alertname="GPUVRAMLeakPredictedOOM"
+    equal: ["gpu"]
+
+receivers:
+  - name: default-webhook
+    webhook_configs:
+      - url: "http://host.docker.internal:8085/api/v1/webhooks/alertmanager"
+        send_resolved: true
+  - name: critical-webhook
+    webhook_configs:
+      - url: "http://host.docker.internal:8085/api/v1/webhooks/alertmanager"
+        send_resolved: true
+  - name: finops-webhook
+    webhook_configs:
+      - url: "http://host.docker.internal:8085/api/v1/webhooks/alertmanager"
+        send_resolved: true

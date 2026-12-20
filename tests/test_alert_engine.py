@@ -1,8 +1,9 @@
-"""Tests for Prometheus alerts.yml parsing, PromQL expression evaluation, and alert state transitions."""
+"""Tests for Prometheus alerts.yml parsing, PromQL evaluation (incl. avg_over_time/predict_linear), and K8s parity."""
 
 from pathlib import Path
 
 import pytest
+import yaml
 
 from watchdog.alert_engine import (
     AlertEngine,
@@ -11,9 +12,11 @@ from watchdog.alert_engine import (
     parse_duration_seconds,
     render_annotation,
 )
-from watchdog.telemetry import GPUMetricsSnapshot
+from watchdog.telemetry import GPUMetricsSnapshot, GPUProcessInfo
 
-ALERTS_FILE = Path(__file__).resolve().parent.parent / "prometheus" / "alerts.yml"
+ROOT = Path(__file__).resolve().parent.parent
+ALERTS_FILE = ROOT / "prometheus" / "alerts.yml"
+K8S_RULE_FILE = ROOT / "k8s" / "prometheusrule.yaml"
 
 
 def _snap(
@@ -23,6 +26,7 @@ def _snap(
     gpu_util: float = 5.0,
     temp_c: float = 45.0,
     ts: float = 1000.0,
+    processes: tuple[GPUProcessInfo, ...] = (),
 ) -> GPUMetricsSnapshot:
     fb_free = max(0.0, fb_total - fb_used)
     return GPUMetricsSnapshot(
@@ -42,6 +46,7 @@ def _snap(
         sm_clock_mhz=1800.0,
         mem_clock_mhz=7000.0,
         timestamp=ts,
+        processes=processes,
     )
 
 
@@ -55,21 +60,34 @@ def test_parse_duration_seconds() -> None:
         parse_duration_seconds("10x")
 
 
-def test_load_real_alerts_yml() -> None:
+def test_load_real_alerts_yml_and_k8s_parity() -> None:
     rules = load_alert_rules(ALERTS_FILE)
     names = {r.name: r for r in rules}
     assert set(names.keys()) == {
         "GPUHighVRAMUsage",
+        "GPUVRAMLeakPredictedOOM",
         "GPUThermalThrottlingRisk",
         "GPUIdleCostWaste",
+        "DCGMExporterDown",
     }
     assert names["GPUHighVRAMUsage"].for_seconds == 30.0
+    assert names["GPUVRAMLeakPredictedOOM"].for_seconds == 60.0
     assert names["GPUThermalThrottlingRisk"].for_seconds == 60.0
     assert names["GPUIdleCostWaste"].for_seconds == 120.0
+    assert names["DCGMExporterDown"].for_seconds == 30.0
+
+    # Ensure K8s PrometheusRule stays strictly in sync with prometheus/alerts.yml (no drift).
+    k8s_doc = yaml.safe_load(K8S_RULE_FILE.read_text(encoding="utf-8"))
+    k8s_rules = {r["alert"]: r for r in k8s_doc["spec"]["groups"][0]["rules"]}
+    assert set(k8s_rules.keys()) == set(names.keys())
+    for name, rule in names.items():
+        assert k8s_rules[name]["expr"] == rule.expr
+        assert k8s_rules[name]["for"] == rule.for_raw
+        assert k8s_rules[name]["labels"] == rule.labels
 
 
-def test_evaluate_promql_expr() -> None:
-    vars_high_vram = {"DCGM_FI_DEV_FB_USED": 7200.0, "DCGM_FI_DEV_FB_FREE": 992.0}
+def test_evaluate_promql_expr_and_label_selectors() -> None:
+    vars_high_vram = {"DCGM_FI_DEV_FB_USED": 7200.0, "DCGM_FI_DEV_FB_FREE": 992.0, "up": 1.0}
     active, val = evaluate_promql_expr(
         "(DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) * 100 > 85",
         vars_high_vram,
@@ -77,12 +95,10 @@ def test_evaluate_promql_expr() -> None:
     assert active is True
     assert val == pytest.approx(87.89, abs=0.05)
 
-    active_idle, val_idle = evaluate_promql_expr(
-        "DCGM_FI_DEV_GPU_UTIL < 15 and DCGM_FI_DEV_FB_USED > 500",
-        {"DCGM_FI_DEV_GPU_UTIL": 4.0, "DCGM_FI_DEV_FB_USED": 1024.0},
-    )
-    assert active_idle is True
-    assert val_idle == 4.0
+    down_active, _ = evaluate_promql_expr('up{job="dcgm-exporter"} == 0', {"up": 0.0})
+    assert down_active is True
+    up_active, _ = evaluate_promql_expr('up{job="dcgm-exporter"} == 0', {"up": 1.0})
+    assert up_active is False
 
 
 def test_render_annotation() -> None:
@@ -96,43 +112,56 @@ def test_render_annotation() -> None:
 
 def test_alert_state_machine_pending_firing_resolved() -> None:
     engine = AlertEngine.from_file(ALERTS_FILE)
+    proc = (GPUProcessInfo(pid=9999, name="train.py", used_vram_mib=7000.0),)
 
-    # t=0: High VRAM (>85%) starts pending
-    events = engine.evaluate([_snap(fb_used=7300.0, fb_total=8192.0, gpu_util=50.0)], now=1000.0)
-    assert len(events) == 1
-    assert events[0].alert_name == "GPUHighVRAMUsage"
-    assert events[0].new_state == "pending"
+    events = engine.evaluate([_snap(fb_used=7300.0, gpu_util=50.0, processes=proc)], now=1000.0)
+    assert any(e.alert_name == "GPUHighVRAMUsage" and e.new_state == "pending" for e in events)
 
     # t=29s: still pending
-    events = engine.evaluate([_snap(fb_used=7300.0, fb_total=8192.0, gpu_util=50.0)], now=1029.0)
-    assert events == []
+    events = engine.evaluate([_snap(fb_used=7300.0, gpu_util=50.0, processes=proc)], now=1029.0)
+    assert not any(e.alert_name == "GPUHighVRAMUsage" for e in events)
 
-    # t=30s: transitions to firing
-    events = engine.evaluate([_snap(fb_used=7300.0, fb_total=8192.0, gpu_util=50.0)], now=1030.0)
-    assert len(events) == 1
-    assert events[0].new_state == "firing"
+    # t=30s: transitions to firing with PID attribution
+    events = engine.evaluate([_snap(fb_used=7300.0, gpu_util=50.0, processes=proc)], now=1030.0)
+    fired = [e for e in events if e.alert_name == "GPUHighVRAMUsage" and e.new_state == "firing"]
+    assert len(fired) == 1
+    assert fired[0].top_processes[0]["pid"] == 9999
     assert len(engine.get_firing_alerts(now=1030.0)) == 1
 
     # t=40s: VRAM freed -> resolved
-    events = engine.evaluate([_snap(fb_used=300.0, fb_total=8192.0, gpu_util=50.0)], now=1040.0)
-    assert len(events) == 1
-    assert events[0].new_state == "resolved"
+    events = engine.evaluate([_snap(fb_used=300.0, gpu_util=50.0)], now=1040.0)
+    assert any(e.alert_name == "GPUHighVRAMUsage" and e.new_state == "resolved" for e in events)
     assert engine.get_firing_alerts(now=1040.0) == []
 
 
-def test_pending_resets_before_for_duration() -> None:
+def test_idle_cost_waste_avg_over_time_ignores_brief_spike() -> None:
     engine = AlertEngine.from_file(ALERTS_FILE)
-    # Trigger GPUIdleCostWaste (for: 2m = 120s)
-    events = engine.evaluate([_snap(fb_used=1024.0, gpu_util=3.0)], now=100.0)
-    assert events[0].alert_name == "GPUIdleCostWaste"
-    assert events[0].new_state == "pending"
+    # 15s intervals holding 1024 MiB VRAM; a single 69% spike occurs at sample 6 (90s)
+    # 2m rolling average stays < 15%, so GPUIdleCostWaste must NOT flap back to inactive.
+    utils = [0, 0, 0, 0, 0, 0, 69, 0, 0, 0, 0]
+    fired = []
+    for i, u in enumerate(utils):
+        evs = engine.evaluate([_snap(fb_used=1024.0, gpu_util=float(u))], now=float(i * 15))
+        fired.extend([e for e in evs if e.alert_name == "GPUIdleCostWaste"])
 
-    # At t=180s (80s < 120s), compute util spikes to 60% -> resets to inactive without firing
-    events = engine.evaluate([_snap(fb_used=1024.0, gpu_util=60.0)], now=180.0)
-    assert any(e.alert_name == "GPUIdleCostWaste" and e.new_state == "inactive" for e in events)
-    assert engine.get_firing_alerts(now=180.0) == []
+    assert fired[0].new_state == "pending"
+    assert not any(e.new_state == "inactive" for e in fired)
+    assert any(e.new_state == "firing" for e in fired)
 
-    # At t=305s (120s after re-entering idle at t=185s), fires properly
-    engine.evaluate([_snap(fb_used=1024.0, gpu_util=2.0)], now=185.0)
-    events = engine.evaluate([_snap(fb_used=1024.0, gpu_util=2.0)], now=305.0)
-    assert any(e.alert_name == "GPUIdleCostWaste" and e.new_state == "firing" for e in events)
+
+def test_predictive_vram_leak_fires_before_85pct() -> None:
+    engine = AlertEngine.from_file(ALERTS_FILE)
+    # Linear ramp +100 MiB every 15s (400 MiB/min) from 1000 MiB -> 4600 MiB (only 56% used!)
+    # predict_linear(5m, 600s) exceeds 8192 MiB at ~8m and fires after 1m pending.
+    all_events = []
+    for step in range(38):
+        used = 1000.0 + step * 100.0
+        assert (used / 8192.0) * 100.0 < 60.0  # Still well below 85% threshold!
+        evs = engine.evaluate([_snap(fb_used=used, gpu_util=50.0)], now=float(step * 15))
+        all_events.extend(evs)
+
+    assert any(
+        e.alert_name == "GPUVRAMLeakPredictedOOM" and e.new_state == "firing"
+        for e in all_events
+    )
+    assert not any(e.alert_name == "GPUHighVRAMUsage" for e in all_events)

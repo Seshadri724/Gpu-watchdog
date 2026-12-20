@@ -118,6 +118,12 @@ class DCGMCompatCollector:
             DCGM_LABELS,
             registry=self.registry,
         )
+        self.process_vram_mib = Gauge(
+            "gpu_watchdog_process_vram_mib",
+            "Dedicated GPU VRAM (in MiB) allocated by an individual OS process.",
+            ["gpu", "pid", "process_name", "modelName", "Hostname"],
+            registry=self.registry,
+        )
 
     def update(self) -> list[GPUMetricsSnapshot]:
         """Poll the underlying telemetry provider and update all Prometheus metrics."""
@@ -145,6 +151,18 @@ class DCGMCompatCollector:
                 waste = (dt / 3600.0) * self.hourly_rate_usd
                 if waste > 0:
                     self.idle_waste_usd.labels(**labels).inc(waste)
+
+        # Refresh per-PID VRAM attribution series so exited processes disappear cleanly.
+        self.process_vram_mib.clear()
+        for snap in snapshots:
+            for proc in snap.processes:
+                self.process_vram_mib.labels(
+                    gpu=str(snap.gpu_index),
+                    pid=str(proc.pid),
+                    process_name=proc.name,
+                    modelName=snap.name,
+                    Hostname=snap.hostname,
+                ).set(proc.used_vram_mib)
         return snapshots
 
     def render_prometheus_text(self) -> bytes:

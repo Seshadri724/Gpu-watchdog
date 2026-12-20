@@ -23,9 +23,32 @@ jobs:
       - name: Lint with ruff
         run: ruff check .
 
-      - name: Validate Prometheus & Compose YAML configs
-        run: |
-          python -c "import yaml, json; yaml.safe_load(open('prometheus/prometheus.yml')); yaml.safe_load(open('prometheus/alerts.yml')); yaml.safe_load(open('docker-compose.yml')); json.load(open('grafana/dashboards/gpu-watchdog-overview.json'))"
-
       - name: Run unit & integration tests
-        run: pytest -v --cov=watchdog --cov=exporter
+        run: pytest -v --cov=watchdog --cov=exporter --cov=simulator
+
+  validate-observability-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Prometheus config, rules, and promtool unit tests
+        run: |
+          docker run --rm --entrypoint promtool -v "${{ github.workspace }}:/work" -w /work prom/prometheus:latest check config prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool -v "${{ github.workspace }}:/work" -w /work prom/prometheus:latest check rules prometheus/alerts.yml
+          docker run --rm --entrypoint promtool -v "${{ github.workspace }}:/work" -w /work prom/prometheus:latest test rules prometheus/alerts_test.yml
+
+      - name: Validate Alertmanager config with amtool
+        run: |
+          docker run --rm --entrypoint amtool -v "${{ github.workspace }}:/work" -w /work prom/alertmanager:latest check-config alertmanager/alertmanager.yml
+
+      - name: Validate Grafana dashboard JSON, Compose, and Kubernetes manifests
+        run: |
+          python3 -c "import yaml, json, glob; json.load(open('grafana/dashboards/gpu-watchdog-overview.json')); yaml.safe_load(open('docker-compose.yml')); [list(yaml.safe_load_all(open(f))) for f in glob.glob('k8s/*.yaml')]; print('All configs valid')"
+
+  docker-build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build simulator container image
+        run: docker build -t gpu-watchdog-simulator:ci ./simulator

@@ -9,11 +9,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from exporter.dcgm_compat_exporter import DCGMCompatCollector
 from watchdog.alert_engine import AlertEngine
+from watchdog.incidents import IncidentBundleWriter
 from watchdog.report import SessionRecorder
 from watchdog.telemetry import GPUMetricsSnapshot, TelemetryProvider
 
@@ -29,12 +30,15 @@ class WatchdogState:
         poll_interval: float = 2.0,
         history_limit: int = 180,
         recorder: SessionRecorder | None = None,
+        incident_writer: IncidentBundleWriter | None = None,
     ) -> None:
         self.provider = provider
         self.collector = collector
         self.engine = engine
         self.poll_interval = poll_interval
         self.recorder = recorder
+        self.incident_writer = incident_writer or IncidentBundleWriter()
+        self.webhook_deliveries: deque[dict[str, Any]] = deque(maxlen=50)
         self.history: deque[dict[str, Any]] = deque(maxlen=history_limit)
         self.latest: list[GPUMetricsSnapshot] = []
         self.started_at = time.time()
@@ -74,6 +78,21 @@ class WatchdogState:
             for ev in events:
                 self.recorder.record_event(ev.to_dict())
 
+        snap_by_gpu = {s.gpu_index: s for s in snapshots}
+        for ev in events:
+            if ev.new_state == "firing" and ev.gpu_index in snap_by_gpu:
+                self.incident_writer.capture(
+                    alert_name=ev.alert_name,
+                    severity=ev.severity,
+                    value=ev.value,
+                    summary=ev.summary,
+                    description=ev.description,
+                    runbook_url=ev.runbook_url,
+                    snapshot=snap_by_gpu[ev.gpu_index],
+                    recent_history=list(self.history),
+                    timestamp=ev.timestamp,
+                )
+
         return snapshots
 
     def summary(self) -> dict[str, Any]:
@@ -96,6 +115,7 @@ class WatchdogState:
             "firing_count": len(firing),
             "pending_count": len(pending),
             "total_events": len(self.engine.events),
+            "incidents_captured": len(self.incident_writer.recent),
             "current_gpu": gpu,
         }
 
@@ -239,6 +259,23 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         </table>
       </div>
     </section>
+
+    <section class="grid-2" style="margin-top:16px;">
+      <div class="card">
+        <div class="chart-title"><span>Active GPU Processes (Per-PID Attribution)</span></div>
+        <table>
+          <thead><tr><th>PID</th><th>Process</th><th>Type</th><th>VRAM (MiB)</th></tr></thead>
+          <tbody id="procs-body"><tr><td colspan="4" style="color:var(--muted)">No active GPU processes reported.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="chart-title"><span>Captured Incident Bundles</span><a class="pill" href="/api/v1/incidents" target="_blank" style="padding:2px 8px;font-size:0.75rem;">JSON</a></div>
+        <table>
+          <thead><tr><th>Time</th><th>Alert</th><th>Top PID</th></tr></thead>
+          <tbody id="incidents-body"><tr><td colspan="3" style="color:var(--muted)">No firing incident bundles yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
   </div>
 
   <script>
@@ -263,14 +300,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function refresh() {
       try {
-        const [telRes, alertRes, sumRes] = await Promise.all([
+        const [telRes, alertRes, sumRes, incRes] = await Promise.all([
           fetch('/api/v1/telemetry'),
           fetch('/api/v1/alerts'),
-          fetch('/api/v1/summary')
+          fetch('/api/v1/summary'),
+          fetch('/api/v1/incidents')
         ]);
         const tel = await telRes.json();
         const alertsData = await alertRes.json();
         const summary = await sumRes.json();
+        const incData = await incRes.json();
 
         const g = summary.current_gpu || {};
         document.getElementById('gpu-meta').textContent =
@@ -309,6 +348,22 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             return `<tr><td>${t}</td><td>${ev.alert_name}</td><td><span class="badge state-${ev.new_state}">${ev.previous_state} → ${ev.new_state}</span></td></tr>`;
           }).join('');
         }
+
+        const procs = g.processes || [];
+        const procsBody = document.getElementById('procs-body');
+        procsBody.innerHTML = procs.length
+          ? procs.slice(0, 8).map(p => `<tr><td><code>${p.pid}</code></td><td>${p.name}</td><td>${p.kind || 'compute'}</td><td>${(p.used_vram_mib || 0).toFixed(1)}</td></tr>`).join('')
+          : '<tr><td colspan="4" style="color:var(--muted)">No active GPU processes reported.</td></tr>';
+
+        const incidents = (incData.incidents || []).slice(-6).reverse();
+        const incBody = document.getElementById('incidents-body');
+        incBody.innerHTML = incidents.length
+          ? incidents.map(inc => {
+              const t = new Date(inc.timestamp * 1000).toLocaleTimeString();
+              const top = (inc.top_processes && inc.top_processes[0]) ? `${inc.top_processes[0].name} (${inc.top_processes[0].pid})` : 'n/a';
+              return `<tr><td>${t}</td><td>${inc.alert_name}</td><td>${top}</td></tr>`;
+            }).join('')
+          : '<tr><td colspan="3" style="color:var(--muted)">No firing incident bundles yet.</td></tr>';
       } catch (err) {
         console.error(err);
       }
@@ -394,6 +449,33 @@ def create_app(
     @app.get("/api/v1/summary")
     async def summary() -> dict[str, Any]:
         return state.summary()
+
+    @app.get("/api/v1/incidents")
+    async def incidents() -> dict[str, Any]:
+        return {
+            "status": "success",
+            "incidents": list(state.incident_writer.recent),
+            "webhooks": list(state.webhook_deliveries),
+        }
+
+    @app.post("/api/v1/webhooks/alertmanager")
+    async def alertmanager_webhook(request: Request) -> dict[str, Any]:
+        payload = await request.json()
+        received_at = time.time()
+        alerts_list = payload.get("alerts") if isinstance(payload, dict) else []
+        state.webhook_deliveries.append(
+            {
+                "received_at": received_at,
+                "status": payload.get("status", "unknown") if isinstance(payload, dict) else "unknown",
+                "alert_count": len(alerts_list or []),
+                "payload": payload,
+            }
+        )
+        return {
+            "status": "accepted",
+            "received_at": received_at,
+            "alerts_processed": len(alerts_list or []),
+        }
 
     return app
 

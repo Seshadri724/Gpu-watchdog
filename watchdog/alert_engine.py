@@ -1,9 +1,16 @@
-"""Prometheus alerts.yml parser and stateful PromQL-subset alert evaluation engine."""
+"""Prometheus alerts.yml parser and stateful PromQL-subset alert evaluation engine.
+
+Note: This module is a lightweight local harness for verifying `prometheus/alerts.yml`
+rules in `.venv` on Windows/bare-metal without Docker. In production and Docker Compose
+deployments, real Prometheus evaluates the same `prometheus/alerts.yml` file (and CI
+validates it with `promtool check rules` and `promtool test rules`).
+"""
 
 from __future__ import annotations
 
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +24,7 @@ AlertState = Literal["inactive", "pending", "firing"]
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?\s*$")
 _TOKEN_RE = re.compile(
-    r"\s*(>=|<=|==|!=|>|<|\+|-|\*|/|\(|\)|[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?)\s*"
+    r"\s*(>=|<=|==|!=|>|<|\+|-|\*|/|\(|\)|\[|\]|,|[A-Za-z_][A-Za-z0-9_]*\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?(?:ms|s|m|h|d)|\d+(?:\.\d+)?)\s*"
 )
 
 
@@ -36,12 +43,51 @@ def parse_duration_seconds(raw: str | int | float | None) -> float:
     return value * multipliers[unit]
 
 
-class _ExprParser:
-    """Safe recursive-descent parser/evaluator for PromQL scalar/metric expressions."""
+def _ols_slope(samples: list[tuple[float, float]]) -> float:
+    """Return ordinary-least-squares slope (units per second) for (ts, val) pairs."""
+    if len(samples) < 2:
+        return 0.0
+    t0 = samples[0][0]
+    xs = [t - t0 for t, _ in samples]
+    ys = [v for _, v in samples]
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    if denom <= 0.0:
+        return 0.0
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    return num / denom
 
-    def __init__(self, tokens: list[str], variables: dict[str, float]) -> None:
+
+def _window_samples(
+    history: dict[str, deque[tuple[float, float]]] | None,
+    metric: str,
+    window_sec: float,
+    now: float | None,
+    fallback_val: float,
+) -> list[tuple[float, float]]:
+    if not history or metric not in history or not history[metric]:
+        return [(now or 0.0, fallback_val)]
+    ref = now if now is not None else history[metric][-1][0]
+    cutoff = ref - window_sec
+    pts = [(t, v) for t, v in history[metric] if t >= cutoff]
+    return pts if pts else [history[metric][-1]]
+
+
+class _ExprParser:
+    """Safe recursive-descent parser/evaluator for PromQL alerting expressions."""
+
+    def __init__(
+        self,
+        tokens: list[str],
+        variables: dict[str, float],
+        history: dict[str, deque[tuple[float, float]]] | None = None,
+        now: float | None = None,
+    ) -> None:
         self.tokens = tokens
         self.vars = variables
+        self.history = history
+        self.now = now
         self.pos = 0
 
     def _peek(self) -> str | None:
@@ -51,6 +97,12 @@ class _ExprParser:
         tok = self.tokens[self.pos]
         self.pos += 1
         return tok
+
+    def _expect(self, expected: str) -> None:
+        tok = self._peek()
+        if tok != expected:
+            raise ValueError(f"Expected {expected!r}, got {tok!r} in PromQL expression")
+        self._consume()
 
     def parse(self) -> tuple[bool, float]:
         result = self._parse_or()
@@ -122,6 +174,39 @@ class _ExprParser:
             return self._parse_primary()
         return self._parse_primary()
 
+    def _parse_range_selector(self) -> tuple[str, float]:
+        metric_tok = self._consume()
+        metric = metric_tok.split("{", 1)[0]
+        self._expect("[")
+        dur_tok = self._consume()
+        self._expect("]")
+        return metric, parse_duration_seconds(dur_tok)
+
+    def _parse_func_call(self, fn_name: str) -> float:
+        self._expect("(")
+        if fn_name == "avg_over_time":
+            metric, window_sec = self._parse_range_selector()
+            self._expect(")")
+            fallback = float(self.vars.get(metric, 0.0))
+            pts = _window_samples(self.history, metric, window_sec, self.now, fallback)
+            return sum(v for _, v in pts) / len(pts)
+        if fn_name == "deriv":
+            metric, window_sec = self._parse_range_selector()
+            self._expect(")")
+            fallback = float(self.vars.get(metric, 0.0))
+            pts = _window_samples(self.history, metric, window_sec, self.now, fallback)
+            return _ols_slope(pts)
+        if fn_name == "predict_linear":
+            metric, window_sec = self._parse_range_selector()
+            self._expect(",")
+            horizon_sec = self._parse_additive()
+            self._expect(")")
+            fallback = float(self.vars.get(metric, 0.0))
+            pts = _window_samples(self.history, metric, window_sec, self.now, fallback)
+            slope = _ols_slope(pts)
+            return pts[-1][1] + slope * horizon_sec
+        raise ValueError(f"Unsupported PromQL function {fn_name!r}")
+
     def _parse_primary(self) -> float:
         tok = self._peek()
         if tok is None:
@@ -129,20 +214,26 @@ class _ExprParser:
         if tok == "(":
             self._consume()
             val = self._parse_additive()
-            if self._peek() != ")":
-                raise ValueError("Missing closing parenthesis in PromQL expression")
-            self._consume()
+            self._expect(")")
             return val
         self._consume()
         if tok[0].isdigit():
             return float(tok)
-        if tok in self.vars:
-            return float(self.vars[tok])
+        if self._peek() == "(":
+            return self._parse_func_call(tok)
+        base_name = tok.split("{", 1)[0]
+        if base_name in self.vars:
+            return float(self.vars[base_name])
         raise ValueError(f"Unknown metric identifier {tok!r} in PromQL expression")
 
 
-def evaluate_promql_expr(expr: str, variables: dict[str, float]) -> tuple[bool, float]:
-    """Evaluate a PromQL alerting expression against current metric values."""
+def evaluate_promql_expr(
+    expr: str,
+    variables: dict[str, float],
+    history: dict[str, deque[tuple[float, float]]] | None = None,
+    now: float | None = None,
+) -> tuple[bool, float]:
+    """Evaluate a PromQL alerting expression against current values and optional sliding history."""
     tokens: list[str] = []
     idx = 0
     while idx < len(expr):
@@ -154,7 +245,7 @@ def evaluate_promql_expr(expr: str, variables: dict[str, float]) -> tuple[bool, 
             raise ValueError(f"Invalid syntax near {expr[idx:idx + 16]!r} in expression {expr!r}")
         tokens.append(match.group(1))
         idx = match.end()
-    return _ExprParser(tokens, variables).parse()
+    return _ExprParser(tokens, variables, history=history, now=now).parse()
 
 
 def render_annotation(template: str, labels: dict[str, str], value: float) -> str:
@@ -201,6 +292,8 @@ class AlertInstance:
     last_evaluated: float = 0.0
     summary: str = ""
     description: str = ""
+    runbook_url: str = ""
+    top_processes: list[dict[str, Any]] = field(default_factory=list)
 
     def pending_elapsed(self, now: float | None = None) -> float:
         if self.active_at is None:
@@ -216,6 +309,7 @@ class AlertInstance:
             "gpu_index": self.gpu_index,
             "state": self.state,
             "severity": self.rule.labels.get("severity", "warning"),
+            "category": self.rule.labels.get("category", "general"),
             "expr": self.rule.expr,
             "for_seconds": self.rule.for_seconds,
             "for_raw": self.rule.for_raw,
@@ -225,7 +319,9 @@ class AlertInstance:
             "annotations": {
                 "summary": self.summary or self.rule.annotations.get("summary", ""),
                 "description": self.description or self.rule.annotations.get("description", ""),
+                "runbook_url": self.runbook_url or self.rule.annotations.get("runbook_url", ""),
             },
+            "top_processes": self.top_processes,
             "activeAt": self.active_at,
             "firedAt": self.fired_at,
         }
@@ -244,6 +340,8 @@ class AlertEvent:
     value: float
     summary: str
     description: str
+    runbook_url: str = ""
+    top_processes: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -256,6 +354,8 @@ class AlertEvent:
             "value": round(self.value, 2),
             "summary": self.summary,
             "description": self.description,
+            "runbook_url": self.runbook_url,
+            "top_processes": list(self.top_processes),
         }
 
 
@@ -292,11 +392,14 @@ class AlertEngine:
         rules: list[AlertRule],
         for_scale: float = 1.0,
         webhook_url: str | None = None,
+        history_window_sec: float = 600.0,
     ) -> None:
         self.rules = rules
         self.for_scale = max(0.01, for_scale)
         self.webhook_url = webhook_url
+        self.history_window_sec = history_window_sec
         self._instances: dict[tuple[str, int], AlertInstance] = {}
+        self._metric_history: dict[int, dict[str, deque[tuple[float, float]]]] = {}
         self.events: list[AlertEvent] = []
 
     @classmethod
@@ -307,6 +410,16 @@ class AlertEngine:
         webhook_url: str | None = None,
     ) -> AlertEngine:
         return cls(load_alert_rules(alerts_path), for_scale=for_scale, webhook_url=webhook_url)
+
+    def _record_history(self, gpu_index: int, variables: dict[str, float], ts: float) -> dict[str, deque[tuple[float, float]]]:
+        gpu_hist = self._metric_history.setdefault(gpu_index, {})
+        cutoff = ts - self.history_window_sec
+        for name, val in variables.items():
+            buf = gpu_hist.setdefault(name, deque())
+            buf.append((ts, float(val)))
+            while buf and buf[0][0] < cutoff:
+                buf.popleft()
+        return gpu_hist
 
     def evaluate(
         self,
@@ -319,7 +432,9 @@ class AlertEngine:
 
         for snap in snapshots:
             variables = snap.to_dcgm_variables()
+            gpu_hist = self._record_history(snap.gpu_index, variables, ts)
             labels = snap.to_labels()
+            top_procs = snap.top_processes(limit=5)
 
             for rule in self.rules:
                 key = (rule.name, snap.gpu_index)
@@ -328,16 +443,21 @@ class AlertEngine:
                     inst = AlertInstance(rule=rule, gpu_index=snap.gpu_index, labels=labels)
                     self._instances[key] = inst
 
-                condition_met, value = evaluate_promql_expr(rule.expr, variables)
+                condition_met, value = evaluate_promql_expr(
+                    rule.expr, variables, history=gpu_hist, now=ts
+                )
                 prev_state = inst.state
                 inst.value = value
                 inst.labels = labels
                 inst.last_evaluated = ts
+                inst.top_processes = top_procs
 
                 summary = render_annotation(rule.annotations.get("summary", rule.name), labels, value)
                 description = render_annotation(rule.annotations.get("description", ""), labels, value)
+                runbook_url = rule.annotations.get("runbook_url", "")
                 inst.summary = summary
                 inst.description = description
+                inst.runbook_url = runbook_url
 
                 required_for = rule.for_seconds * self.for_scale
 
@@ -368,6 +488,8 @@ class AlertEngine:
                         value=value,
                         summary=summary,
                         description=description,
+                        runbook_url=runbook_url,
+                        top_processes=tuple(top_procs),
                     )
                     self.events.append(event)
                     new_events.append(event)
@@ -387,6 +509,8 @@ class AlertEngine:
             "value": round(event.value, 2),
             "summary": event.summary,
             "description": event.description,
+            "runbook_url": event.runbook_url,
+            "top_processes": list(event.top_processes),
             "timestamp": event.timestamp,
         }
         try:

@@ -1,0 +1,67 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: gpu-watchdog-alerts
+  namespace: gpu-observability
+  labels:
+    app.kubernetes.io/name: gpu-watchdog
+    app.kubernetes.io/part-of: gpu-watchdog
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: gpu_sre_alerts
+      rules:
+        - alert: GPUHighVRAMUsage
+          expr: (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) * 100 > 85
+          for: 30s
+          labels:
+            severity: critical
+            category: oom
+          annotations:
+            summary: "GPU VRAM nearing OOM (>85%)"
+            description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) VRAM usage is {{ printf \"%.1f\" $value }}%."
+            runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuhighvramusage"
+
+        - alert: GPUVRAMLeakPredictedOOM
+          expr: predict_linear(DCGM_FI_DEV_FB_USED[5m], 600) > (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE) and deriv(DCGM_FI_DEV_FB_USED[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+            category: oom
+          annotations:
+            summary: "GPU VRAM leak predicted to hit OOM within 10 minutes"
+            description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) projected VRAM usage in 10m is {{ printf \"%.0f\" $value }} MiB."
+            runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuvramleakpredictedoom"
+
+        - alert: GPUThermalThrottlingRisk
+          expr: DCGM_FI_DEV_GPU_TEMP > 80
+          for: 1m
+          labels:
+            severity: warning
+            category: thermal
+          annotations:
+            summary: "GPU temperature exceeded 80°C"
+            description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) temperature is {{ $value }}°C."
+            runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gputhermalthrottlingrisk"
+
+        - alert: GPUIdleCostWaste
+          expr: avg_over_time(DCGM_FI_DEV_GPU_UTIL[2m]) < 15 and avg_over_time(DCGM_FI_DEV_FB_USED[2m]) > 500
+          for: 2m
+          labels:
+            severity: warning
+            category: finops
+          annotations:
+            summary: "GPU memory allocated with avg SM util < 15% over 2m (CPU/data bottleneck)"
+            description: "GPU {{ $labels.gpu }} ({{ $labels.modelName }}) averaged {{ printf \"%.1f\" $value }}% SM utilisation while holding >500 MiB VRAM."
+            runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuidlecostwaste"
+
+        - alert: DCGMExporterDown
+          expr: up{job="dcgm-exporter"} == 0
+          for: 30s
+          labels:
+            severity: critical
+            category: availability
+          annotations:
+            summary: "NVIDIA DCGM Exporter scrape target is down"
+            description: "Prometheus cannot scrape {{ $labels.instance }} for job {{ $labels.job }}."
+            runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#dcgmexporterdown"

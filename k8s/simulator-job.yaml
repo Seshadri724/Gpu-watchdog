@@ -1,0 +1,29 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-watchdog-leak-test
+  namespace: gpu-observability
+  labels:
+    app.kubernetes.io/name: gpu-simulator
+    app.kubernetes.io/part-of: gpu-watchdog
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gpu-simulator
+    spec:
+      restartPolicy: Never
+      runtimeClassName: nvidia
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: simulator
+          image: ghcr.io/seshadri724/gpu-watchdog-simulator:latest
+          args: ["--mode", "leak", "--duration", "180", "--target-vram-pct", "90"]
+          resources:
+            limits:
+              nvidia.com/gpu: 1

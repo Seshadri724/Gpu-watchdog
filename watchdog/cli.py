@@ -214,11 +214,16 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     print(f"  Peak GPU Temp:       {summary['peak_temp_c']} C")
     print(f"  Idle Waste Duration: {summary['idle_waste_seconds']}s (${summary['idle_waste_usd']:.6f})")
     print(f"  Alert Transitions:   {summary['total_events']}")
+    print(f"  Incident Bundles:    {summary['incidents_captured']}")
     for ev in engine.events:
         print(
             f"    - {ev.alert_name}: {ev.previous_state} -> {ev.new_state} "
             f"(value={ev.value:.1f}, severity={ev.severity})"
         )
+    for inc in state.incident_writer.recent:
+        top = inc["top_processes"][0] if inc["top_processes"] else None
+        top_str = f"PID {top['pid']} ({top['name']}, {top['used_vram_mib']:.0f} MiB)" if top else "no PID reported"
+        print(f"    * Incident bundle: {inc['file']} -> {top_str}")
     print(f"  Session JSONL:       {session_path}")
     print(f"  Proof-of-Work PNG:   {chart_path}")
     return 0

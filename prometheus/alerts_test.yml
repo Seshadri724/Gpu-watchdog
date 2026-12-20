@@ -1,0 +1,128 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: high_vram_usage_fires_after_30s
+    interval: 15s
+    input_series:
+      - series: 'DCGM_FI_DEV_FB_USED{gpu="0",modelName="RTX-5060"}'
+        values: '7200x4'
+      - series: 'DCGM_FI_DEV_FB_FREE{gpu="0",modelName="RTX-5060"}'
+        values: '951x4'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: GPUHighVRAMUsage
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: GPUHighVRAMUsage
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              category: oom
+              gpu: "0"
+              modelName: RTX-5060
+            exp_annotations:
+              summary: "GPU VRAM nearing OOM (>85%)"
+              description: "GPU 0 (RTX-5060) VRAM usage is 88.3%."
+              runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuhighvramusage"
+
+  - name: vram_leak_predicted_oom_fires_before_85pct
+    interval: 15s
+    input_series:
+      # Linearly grows from 1000 MiB to 4600 MiB over 9m (100 MiB per 15s = 400 MiB/min).
+      # At t=5m: used=3000, free=5151, total=8151, predict_linear(10m)=7000.
+      # At t=6m: used=3400, free=4751, total=8151, predict_linear(10m)=7400.
+      # At t=8m: used=4200, free=3951, total=8151, predict_linear(10m)=8200 (>8151, still 51.5% used!).
+      # At t=9m (1m after crossing): GPUVRAMLeakPredictedOOM fires!
+      - series: 'DCGM_FI_DEV_FB_USED{gpu="0",modelName="RTX-5060"}'
+        values: '1000+100x36'
+      - series: 'DCGM_FI_DEV_FB_FREE{gpu="0",modelName="RTX-5060"}'
+        values: '7151-100x36'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GPUVRAMLeakPredictedOOM
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: GPUVRAMLeakPredictedOOM
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: oom
+              gpu: "0"
+              modelName: RTX-5060
+            exp_annotations:
+              summary: "GPU VRAM leak predicted to hit OOM within 10 minutes"
+              description: "GPU 0 (RTX-5060) projected VRAM usage in 10m is 8600 MiB."
+              runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuvramleakpredictedoom"
+
+  - name: thermal_throttling_fires_after_1m
+    interval: 15s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_TEMP{gpu="0",modelName="RTX-5060"}'
+        values: '84x8'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: GPUThermalThrottlingRisk
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: GPUThermalThrottlingRisk
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: thermal
+              gpu: "0"
+              modelName: RTX-5060
+            exp_annotations:
+              summary: "GPU temperature exceeded 80°C"
+              description: "GPU 0 (RTX-5060) temperature is 84°C."
+              runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gputhermalthrottlingrisk"
+
+  - name: idle_cost_waste_ignores_brief_spike_and_fires
+    interval: 15s
+    input_series:
+      # Holds 1024 MiB VRAM; one brief 69% util spike occurs at sample 6 (1m30s)
+      # Average over 2m (8 samples) stays ~8.6% (<15%), so alert does NOT flap!
+      - series: 'DCGM_FI_DEV_GPU_UTIL{gpu="0",modelName="RTX-5060"}'
+        values: '0 0 0 0 0 0 69 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'DCGM_FI_DEV_FB_USED{gpu="0",modelName="RTX-5060"}'
+        values: '1024x18'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GPUIdleCostWaste
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: GPUIdleCostWaste
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: finops
+              gpu: "0"
+              modelName: RTX-5060
+            exp_annotations:
+              summary: "GPU memory allocated with avg SM util < 15% over 2m (CPU/data bottleneck)"
+              description: "GPU 0 (RTX-5060) averaged 8.6% SM utilisation while holding >500 MiB VRAM."
+              runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#gpuidlecostwaste"
+
+  - name: dcgm_exporter_down_fires_after_30s
+    interval: 15s
+    input_series:
+      - series: 'up{job="dcgm-exporter",instance="dcgm-exporter:9400"}'
+        values: '0x4'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: DCGMExporterDown
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: DCGMExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              category: availability
+              job: dcgm-exporter
+              instance: dcgm-exporter:9400
+            exp_annotations:
+              summary: "NVIDIA DCGM Exporter scrape target is down"
+              description: "Prometheus cannot scrape dcgm-exporter:9400 for job dcgm-exporter."
+              runbook_url: "https://github.com/Seshadri724/Gpu-watchdog/blob/main/docs/RUNBOOKS.md#dcgmexporterdown"

@@ -1,21 +1,34 @@
-"""Tests for telemetry providers and DCGM-compatible Prometheus exporter."""
+"""Tests for telemetry providers, per-PID attribution, and DCGM-compatible Prometheus exporter."""
 
 import pytest
 
 from exporter.dcgm_compat_exporter import DCGMCompatCollector
 from watchdog.telemetry import (
     GPUMetricsSnapshot,
+    GPUProcessInfo,
     MockTelemetryProvider,
     NvidiaSmiTelemetryProvider,
+    _normalize_nvml_mem_mib,
 )
 
 
-def test_nvidia_smi_csv_parsing_with_na_fields() -> None:
+def test_normalize_nvml_mem_mib_handles_wddm_sentinels() -> None:
+    assert _normalize_nvml_mem_mib(None) == 0.0
+    assert _normalize_nvml_mem_mib(0) == 0.0
+    assert _normalize_nvml_mem_mib(0xFFFFFFFFFFFFFFFF) == 0.0
+    assert _normalize_nvml_mem_mib(512 * 1024**2) == 512.0
+
+
+def test_nvidia_smi_csv_parsing_with_na_and_processes() -> None:
     sample_csv = (
         "0, GPU-1234-ABCD, NVIDIA GeForce RTX 5060 Laptop GPU, "
         "1024, 7127, 8151, 92, 41, 68, 46.25, 50.00, 2400, [N/A]\n"
     )
-    snaps = NvidiaSmiTelemetryProvider.parse_csv(sample_csv, hostname="win-dev", timestamp=1234.0)
+    apps_csv = "GPU-1234-ABCD, 4242, C:\\Python\\python.exe, 980\n"
+    proc_map = NvidiaSmiTelemetryProvider.parse_processes_csv(apps_csv)
+    snaps = NvidiaSmiTelemetryProvider.parse_csv(
+        sample_csv, hostname="win-dev", timestamp=1234.0, processes_by_uuid=proc_map
+    )
     assert len(snaps) == 1
     s = snaps[0]
     assert s.gpu_index == 0
@@ -27,9 +40,13 @@ def test_nvidia_smi_csv_parsing_with_na_fields() -> None:
     assert s.gpu_temp_c == 68.0
     assert s.power_usage_w == 46.25
     assert s.mem_clock_mhz == 0.0
+    assert len(s.processes) == 1
+    assert s.processes[0].pid == 4242
+    assert s.processes[0].name == "python.exe"
+    assert s.processes[0].used_vram_mib == 980.0
 
 
-def test_mock_provider_scenarios() -> None:
+def test_mock_provider_scenarios_include_processes() -> None:
     provider = MockTelemetryProvider()
     idle = provider.collect()[0]
     assert idle.gpu_util_pct < 15.0
@@ -37,11 +54,13 @@ def test_mock_provider_scenarios() -> None:
     provider.set_scenario("compute")
     comp = provider.collect()[0]
     assert comp.gpu_util_pct > 80.0
+    assert comp.processes[0].name == "stress_scenarios.py"
 
     provider.set_scenario("bottleneck")
     bn = provider.collect()[0]
     assert bn.fb_used_mib > 500.0
     assert bn.gpu_util_pct < 15.0
+    assert bn.processes[0].pid == 5150
 
 
 class _StaticSequenceProvider:
@@ -57,8 +76,8 @@ class _StaticSequenceProvider:
         pass
 
 
-def test_dcgm_compat_collector_metrics_and_idle_waste_counter() -> None:
-    def make_snap(ts: float, util: float, used: float) -> GPUMetricsSnapshot:
+def test_dcgm_compat_collector_metrics_pids_and_idle_waste_counter() -> None:
+    def make_snap(ts: float, util: float, used: float, procs: tuple[GPUProcessInfo, ...] = ()) -> GPUMetricsSnapshot:
         return GPUMetricsSnapshot(
             gpu_index=0,
             uuid="GPU-XYZ",
@@ -76,19 +95,24 @@ def test_dcgm_compat_collector_metrics_and_idle_waste_counter() -> None:
             sm_clock_mhz=1200.0,
             mem_clock_mhz=7000.0,
             timestamp=ts,
+            processes=procs,
         )
 
-    # First poll initializes timestamp; second poll is 3600s later while idle w/ 1024 MiB -> +$2.00 waste
+    proc = (GPUProcessInfo(pid=7777, name="train.py", used_vram_mib=950.0),)
     provider = _StaticSequenceProvider(
         [
-            [make_snap(0.0, util=5.0, used=1024.0)],
-            [make_snap(3600.0, util=5.0, used=1024.0)],
+            [make_snap(0.0, util=5.0, used=1024.0, procs=proc)],
+            [make_snap(3600.0, util=5.0, used=1024.0, procs=())],
         ]
     )
     collector = DCGMCompatCollector(provider=provider, hourly_rate_usd=2.0)
     collector.update()
-    collector.update()
+    text_with_pid = collector.render_prometheus_text().decode("utf-8")
+    assert 'gpu_watchdog_process_vram_mib{' in text_with_pid
+    assert 'pid="7777"' in text_with_pid
+    assert 'process_name="train.py"' in text_with_pid
 
+    collector.update()
     text = collector.render_prometheus_text().decode("utf-8")
     assert "DCGM_FI_DEV_FB_USED{" in text
     assert "DCGM_FI_DEV_GPU_UTIL{" in text
@@ -96,3 +120,5 @@ def test_dcgm_compat_collector_metrics_and_idle_waste_counter() -> None:
     assert 'modelName="RTX 5060"' in text
     assert "gpu_watchdog_idle_waste_usd_total{" in text
     assert "2.0" in text
+    # Exited PID 7777 should be cleared on the next update.
+    assert 'pid="7777"' not in text
